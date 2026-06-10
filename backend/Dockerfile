@@ -3,16 +3,10 @@
 # ===========================
 # Stage 1: Builder
 # ===========================
-FROM python:3.14-slim AS builder
+FROM dhi.io/python:3.14-alpine-dev AS builder
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    g++ \
-    make \
-    libpq-dev \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+# Install system dependencies (build tools for C extensions like psycopg2)
+RUN apk add --no-cache gcc g++ make postgresql-dev musl-dev curl
 
 # Install uv (fast Python package installer)
 RUN pip install --no-cache-dir uv
@@ -23,31 +17,29 @@ WORKDIR /app
 # Copy dependency files
 COPY pyproject.toml uv.lock ./
 
-# Install Python dependencies
-RUN uv pip install --system --no-cache -e .
+# Create venv and install Python dependencies
+RUN uv venv /app/.venv && \
+    VIRTUAL_ENV=/app/.venv uv pip install --no-cache -e .
 
 # ===========================
 # Stage 2: Runtime
 # ===========================
-FROM python:3.14-slim AS runtime
+FROM dhi.io/python:3.14-alpine-dev AS runtime
 
 # Install runtime dependencies only
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpq5 \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache libpq curl
 
 # Create non-root user for security
 # Create docker group for socket access (GID will be overridden by group_add in compose)
-RUN groupadd -g 999 docker && \
-    useradd -m -u 1000 -G docker reviewate
+RUN addgroup -g 999 docker && \
+    adduser -D -u 1000 reviewate && \
+    addgroup reviewate docker
 
 # Set working directory
 WORKDIR /app
 
-# Copy installed packages from builder
-COPY --from=builder /usr/local/lib/python3.14/site-packages /usr/local/lib/python3.14/site-packages
-COPY --from=builder /usr/local/bin /usr/local/bin
+# Copy venv from builder
+COPY --from=builder /app/.venv /app/.venv
 
 # Copy application code (world-readable for k8s security context compatibility)
 COPY . .
@@ -56,6 +48,8 @@ RUN chmod -R a+rX /app
 # Create necessary directories
 RUN mkdir -p /etc/reviewate-certs && \
     chown -R reviewate:reviewate /etc/reviewate-certs
+
+ENV PATH="/app/.venv/bin:${PATH}"
 
 # Switch to non-root user
 USER reviewate
@@ -67,5 +61,5 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
     CMD curl -f http://localhost:8000/health || exit 1
 
-# Start server directly (packages installed system-wide via uv)
+# Start server via venv Python
 CMD ["python", "run.py"]

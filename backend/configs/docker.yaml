@@ -64,7 +64,7 @@ plugins:
       scopes: ["read:user", "user:email", "read:org"]
       # Installation authentication (for organization repository access)
       app_id: !ENV ${GITHUB_APP_ID}
-      private_key_path: !ENV ${GITHUB_APP_PRIVATE_KEY_PATH}
+      private_key_path: !ENV ${GITHUB_APP_PRIVATE_KEY_PATH:-}
       webhook_secret: !ENV ${GITHUB_WEBHOOK_SECRET}
       name: !ENV ${GITHUB_APP_NAME}
 
