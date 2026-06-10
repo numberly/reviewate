@@ -265,7 +265,10 @@ async def handle_repositories_added(
         if existing_repo:
             continue  # Skip if already exists
 
-        # Extract avatar URL from owner (repo's owner avatar)
+        # repositories_added items are minimal repo objects (id, name, full_name, private)
+        # — html_url and owner are not included, so we derive them from full_name.
+        full_name = repo_info.get("full_name", repo_info["name"])
+        web_url = repo_info.get("html_url") or f"https://github.com/{full_name}"
         repo_avatar_url = repo_info.get("owner", {}).get("avatar_url")
 
         # Create repository
@@ -274,7 +277,7 @@ async def handle_repositories_added(
             organization_id=org.id,
             external_repo_id=external_repo_id,
             name=repo_info["name"],
-            web_url=repo_info.get("html_url", ""),
+            web_url=web_url,
             provider="github",
             provider_url="https://github.com",
             avatar_url=repo_avatar_url,
@@ -311,7 +314,6 @@ async def handle_repositories_added(
 
         # Queue PR sync for the newly added repository
         try:
-            full_name = repo_info.get("full_name", "")
             owner, _, repo_name = full_name.partition("/")
             if owner and repo_name:
                 broker = get_faststream_broker()

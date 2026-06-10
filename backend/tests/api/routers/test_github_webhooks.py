@@ -626,10 +626,11 @@ def test_repositories_added_webhook_queues_pr_sync(
     assert response.status_code == 202
     assert response.json()["processed"] is True
 
-    # Repo created
+    # Repo created with correct URL derived from full_name (no html_url in minimal payload)
     repo = db_get_repository_by_external_id(db_session, "555")
     assert repo is not None
     assert repo.name == "new-repo"
+    assert repo.web_url == "https://github.com/myorg/new-repo"
 
     # SSE event + PR sync job published
     assert mock_broker.publish.call_count == 2
