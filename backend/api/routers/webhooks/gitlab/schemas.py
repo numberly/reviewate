@@ -41,6 +41,22 @@ class GitLabNoteEvent(BaseModel):
     repository: dict[str, Any] | None = Field(description="Repository object", default=None)
 
 
+class GitLabProjectCreatedSystemHookEvent(BaseModel):
+    """GitLab system hook payload for project_create events.
+
+    Fired by GitLab system hooks (admin-configured) when a new project is created
+    anywhere on the instance.
+    """
+
+    event_name: str = Field(description="Event name (project_create)")
+    project_id: int = Field(description="GitLab project ID")
+    name: str = Field(description="Project name")
+    path: str = Field(description="Project path slug")
+    path_with_namespace: str = Field(description="Full path including namespace (e.g. myorg/myproject)")
+    project_namespace_id: int = Field(description="Namespace (group) ID that owns the project")
+    project_visibility: str | None = Field(default=None, description="Visibility level")
+
+
 class GitLabFeedbackSignalMessage(BaseModel):
     """Message schema for GitLab feedback signal processing."""
 

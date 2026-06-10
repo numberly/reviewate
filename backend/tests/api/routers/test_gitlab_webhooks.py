@@ -3,11 +3,18 @@
 Tests for GitLab MR webhook handlers at /webhooks/gitlab.
 """
 
+from contextlib import contextmanager
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from api.database import db_create_pull_request, db_create_repository
-from api.models import Organization, OrganizationMembership, PullRequest, User
+from api.models import Organization, OrganizationMembership, PullRequest, Repository, User
+from api.routers.sources.gitlab import consumer as gitlab_consumer
+from api.routers.sources.gitlab.schemas import GitLabProjectCreatedMessage
+from tests.utils.factories import OrganizationFactory, RepositoryFactory
 
 # =============================================================================
 # GitLab MR Webhook Tests (POST /webhooks/gitlab)
@@ -388,3 +395,223 @@ def test_gitlab_mr_webhook_repository_not_found(
     # Verify error response
     assert response.status_code == 404
     assert "Repository not found" in response.json()["detail"]
+
+
+# =============================================================================
+# GitLab system hook tests (project_create)
+# =============================================================================
+
+
+@patch("api.routers.webhooks.gitlab.handlers.get_faststream_broker")
+def test_gitlab_project_create_system_hook_queues_message(
+    mock_get_broker,
+    client: TestClient,
+    test_app,
+):
+    """Test that project_create system hook publishes to the queue and returns 202."""
+    mock_broker = MagicMock()
+    mock_broker.publish = AsyncMock(return_value=None)
+    mock_get_broker.return_value = mock_broker
+
+    payload = {
+        "event_name": "project_create",
+        "project_id": 74,
+        "name": "MyProject",
+        "path": "myproject",
+        "path_with_namespace": "myorg/myproject",
+        "project_namespace_id": 42,
+        "project_visibility": "private",
+    }
+
+    response = client.post(
+        "/webhooks/gitlab",
+        json=payload,
+        headers={"x-gitlab-token": "test-webhook-secret"},
+    )
+
+    assert response.status_code == 202
+    assert response.json()["processed"] is True
+
+    mock_broker.publish.assert_called_once()
+    msg = mock_broker.publish.call_args[0][0]
+    assert msg.project_id == 74
+    assert msg.namespace_id == 42
+    assert mock_broker.publish.call_args[1]["stream"] == "reviewate.events.gitlab.project_created"
+
+
+# =============================================================================
+# GitLab project_created consumer tests
+# =============================================================================
+
+
+@pytest.mark.asyncio
+@patch("api.sse.publishers.get_faststream_broker")
+@patch("api.routers.sources.gitlab.consumer.get_faststream_broker")
+@patch("api.routers.sources.gitlab.consumer.get_current_app")
+async def test_handle_project_created_root_group(
+    mock_get_app,
+    mock_get_broker_consumer,
+    mock_get_broker_sse,
+    db_session: Session,
+):
+    """Root-group project: namespace_id matches external_org_id directly — no resolve_root_group call."""
+    org = OrganizationFactory.build(
+        external_org_id="42",
+        provider="gitlab",
+        provider_url="https://gitlab.com",
+        installation_id="gitlab-group-42",
+        gitlab_access_token_encrypted="encrypted-token",
+    )
+    db_session.add(org)
+    db_session.commit()
+
+    mock_app = MagicMock()
+    mock_gitlab = AsyncMock()
+    mock_gitlab.fetch_project.return_value = {
+        "id": 74,
+        "name": "MyProject",
+        "web_url": "https://gitlab.com/myorg/myproject",
+        "avatar_url": None,
+        "namespace": {"avatar_url": None},
+    }
+    mock_app.gitlab = mock_gitlab
+
+    @contextmanager
+    def _session():
+        yield db_session
+
+    mock_app.database.session = _session
+    mock_get_app.return_value = mock_app
+
+    mock_broker = MagicMock()
+    mock_broker.publish = AsyncMock(return_value=None)
+    mock_get_broker_consumer.return_value = mock_broker
+    mock_get_broker_sse.return_value = mock_broker
+
+    with patch("api.routers.sources.gitlab.consumer.get_encryptor") as mock_enc:
+        mock_enc.return_value.decrypt.return_value = "plain-token"
+
+        message = GitLabProjectCreatedMessage(
+            project_id=74,
+            namespace_id=42,
+            path_with_namespace="myorg/myproject",
+        )
+        await gitlab_consumer.handle_project_created(message)
+
+    # resolve_root_group should NOT have been called (direct match)
+    mock_gitlab.resolve_root_group.assert_not_called()
+
+    # Repository created
+    repo = db_session.query(Repository).filter(Repository.external_repo_id == "74").first()
+    assert repo is not None
+    assert repo.name == "MyProject"
+    assert repo.organization_id == org.id
+
+    # SSE + MR sync queued
+    assert mock_broker.publish.call_count == 2
+
+
+@pytest.mark.asyncio
+@patch("api.sse.publishers.get_faststream_broker")
+@patch("api.routers.sources.gitlab.consumer.get_faststream_broker")
+@patch("api.routers.sources.gitlab.consumer.get_current_app")
+async def test_handle_project_created_subgroup(
+    mock_get_app,
+    mock_get_broker_consumer,
+    mock_get_broker_sse,
+    db_session: Session,
+):
+    """Subgroup project: namespace_id doesn't match, resolve_root_group is called to find root."""
+    org = OrganizationFactory.build(
+        external_org_id="10",  # root group ID
+        provider="gitlab",
+        provider_url="https://gitlab.com",
+        installation_id="gitlab-group-10",
+        gitlab_access_token_encrypted="encrypted-token",
+    )
+    db_session.add(org)
+    db_session.commit()
+
+    mock_app = MagicMock()
+    mock_gitlab = AsyncMock()
+    # Subgroup namespace_id=99 does not exist in DB; resolve returns root id=10
+    mock_gitlab.resolve_root_group.return_value = {"id": 10, "path": "myorg"}
+    mock_gitlab.fetch_project.return_value = {
+        "id": 74,
+        "name": "MyProject",
+        "web_url": "https://gitlab.com/myorg/sub/myproject",
+        "avatar_url": None,
+        "namespace": {"avatar_url": None},
+    }
+    mock_app.gitlab = mock_gitlab
+
+    @contextmanager
+    def _session():
+        yield db_session
+
+    mock_app.database.session = _session
+    mock_get_app.return_value = mock_app
+
+    mock_broker = MagicMock()
+    mock_broker.publish = AsyncMock(return_value=None)
+    mock_get_broker_consumer.return_value = mock_broker
+    mock_get_broker_sse.return_value = mock_broker
+
+    with patch("api.routers.sources.gitlab.consumer.get_encryptor") as mock_enc:
+        mock_enc.return_value.decrypt.return_value = "plain-token"
+
+        message = GitLabProjectCreatedMessage(
+            project_id=74,
+            namespace_id=99,  # subgroup ID, not in DB
+            path_with_namespace="myorg/sub/myproject",
+        )
+        await gitlab_consumer.handle_project_created(message)
+
+    mock_gitlab.resolve_root_group.assert_called_once_with("plain-token", "99")
+
+    repo = db_session.query(Repository).filter(Repository.external_repo_id == "74").first()
+    assert repo is not None
+    assert repo.organization_id == org.id
+
+
+@pytest.mark.asyncio
+@patch("api.routers.sources.gitlab.consumer.get_current_app")
+async def test_handle_project_created_unknown_namespace(
+    mock_get_app,
+    db_session: Session,
+):
+    """Unknown namespace: neither direct nor resolved group matches — no repo created."""
+    org = OrganizationFactory.build(
+        external_org_id="10",
+        provider="gitlab",
+        provider_url="https://gitlab.com",
+        installation_id="gitlab-group-10",
+        gitlab_access_token_encrypted="encrypted-token",
+    )
+    db_session.add(org)
+    db_session.commit()
+
+    mock_app = MagicMock()
+    mock_gitlab = AsyncMock()
+    mock_gitlab.resolve_root_group.return_value = {"id": 999, "path": "otherorg"}
+    mock_app.gitlab = mock_gitlab
+
+    @contextmanager
+    def _session():
+        yield db_session
+
+    mock_app.database.session = _session
+    mock_get_app.return_value = mock_app
+
+    with patch("api.routers.sources.gitlab.consumer.get_encryptor") as mock_enc:
+        mock_enc.return_value.decrypt.return_value = "plain-token"
+
+        message = GitLabProjectCreatedMessage(
+            project_id=74,
+            namespace_id=55,  # not in DB, resolves to unknown group
+            path_with_namespace="otherorg/project",
+        )
+        await gitlab_consumer.handle_project_created(message)
+
+    repo = db_session.query(Repository).filter(Repository.external_repo_id == "74").first()
+    assert repo is None

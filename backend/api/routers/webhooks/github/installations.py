@@ -30,6 +30,7 @@ from .schemas import (
     GitHubAppInstallationRepositoriesEvent,
     GitHubSyncInstallationMessage,
     GitHubSyncMembersMessage,
+    GitHubSyncRepositoryPRsMessage,
 )
 
 logger = logging.getLogger(__name__)
@@ -307,6 +308,27 @@ async def handle_repositories_added(
             )
         except Exception as e:
             logger.error(f"Failed to publish repository SSE event: {e}", exc_info=True)
+
+        # Queue PR sync for the newly added repository
+        try:
+            full_name = repo_info.get("full_name", "")
+            owner, _, repo_name = full_name.partition("/")
+            if owner and repo_name:
+                broker = get_faststream_broker()
+                sync_message = GitHubSyncRepositoryPRsMessage(
+                    repository_id=str(repository.id),
+                    installation_id=installation_id,
+                    owner=owner,
+                    repo_name=repo_name,
+                )
+                await broker.publish(
+                    sync_message,
+                    stream="reviewate.events.github.sync_repository_prs",
+                    maxlen=STREAM_MAXLEN,
+                )
+                logger.debug(f"Queued PR sync for repository {full_name}")
+        except Exception as e:
+            logger.error(f"Failed to queue PR sync for {repo_info.get('name')}: {e}")
 
     return WebhookResponse(
         message=f"Added {added_count} repositories to organization {org.name}",
