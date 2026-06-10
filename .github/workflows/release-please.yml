@@ -41,7 +41,7 @@ jobs:
         with:
           registry: dhi.io
           username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          password: ${{ secrets.DHI_TOKEN }}
 
       - name: Build and push Docker images
         run: |
