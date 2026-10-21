@@ -20,7 +20,7 @@ dependencies = [
     "fastapi==0.136.1",
     "uvicorn[standard]>=0.46.0",
     "pydantic>=2.13.3",
-    "pydantic-settings>=2.14.0",
+    "pydantic-settings>=2.14.2",
     "sse-starlette>=3.4.1",
     # Database (PostgreSQL with queue support)
     "alembic>=1.17.1",
