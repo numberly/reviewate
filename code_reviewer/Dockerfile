@@ -1,60 +1,60 @@
-## Builder stage — installs deps, then discarded
-FROM python:3.14-slim AS builder
+## Python builder — installs CLI tools and python deps, then discarded
+FROM dhi.io/python:3.14-alpine-dev AS builder
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl ca-certificates gnupg git && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache curl ca-certificates git && \
+    mkdir -p /usr/local/bin
 
 # GitHub CLI
-RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-    -o /usr/share/keyrings/githubcli-archive-keyring.gpg && \
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
-    > /etc/apt/sources.list.d/github-cli.list && \
-    apt-get update && apt-get install -y --no-install-recommends gh && rm -rf /var/lib/apt/lists/*
+ARG GH_VERSION=2.71.0
+RUN ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && \
+    mkdir -p /tmp/gh-extract && \
+    curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${ARCH}.tar.gz" \
+    | tar -xz -C /tmp/gh-extract && \
+    find /tmp/gh-extract -name gh -type f -exec mv {} /usr/local/bin/gh \; && \
+    rm -rf /tmp/gh-extract
 
 # Gitleaks (secret scanner)
 ARG GITLEAKS_VERSION=8.30.0
-RUN ARCH=$(dpkg --print-architecture) && \
-    if [ "$ARCH" = "amd64" ]; then ARCH="x64"; fi && \
+RUN ARCH=$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/') && \
     curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${ARCH}.tar.gz" \
     | tar -xz -C /usr/local/bin gitleaks
 
 # GitLab CLI
 ARG GLAB_VERSION=1.88.0
-RUN curl -fsSL "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_$(dpkg --print-architecture).deb" \
-    -o /tmp/glab.deb && dpkg -i /tmp/glab.deb && rm /tmp/glab.deb
+RUN ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && \
+    mkdir -p /tmp/glab-extract && \
+    curl -fsSL "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/packages/generic/glab/${GLAB_VERSION}/glab_${GLAB_VERSION}_linux_${ARCH}.tar.gz" \
+    | tar -xz -C /tmp/glab-extract && \
+    find /tmp/glab-extract -name glab -type f -exec mv {} /usr/local/bin/glab \; && \
+    rm -rf /tmp/glab-extract
 
 # Python deps
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
-RUN useradd -m -u 1000 reviewate
+RUN pip install --no-cache-dir uv
+RUN adduser -D -u 1000 reviewate
 COPY --chown=reviewate:reviewate pyproject.toml uv.lock /app/
 RUN cd /app && uv sync --frozen --no-dev --no-install-project
 
 
+## Node installer — installs Claude Code CLI, then discarded
+FROM dhi.io/node:24-alpine3.23-dev AS node-installer
+RUN npm install -g @anthropic-ai/claude-code --allow-scripts @anthropic-ai/claude-code
+
+
 ## Runtime stage — only what's needed to run
-FROM python:3.14-slim
+FROM dhi.io/python:3.14-alpine-dev
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    git ca-certificates curl unzip && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache git ca-certificates curl
 
-# Bun + Claude Code CLI (SDK spawns claude-code as subprocess)
-ARG BUN_VERSION=1.2.5
-RUN DPKG_ARCH=$(dpkg --print-architecture) && \
-    case "$DPKG_ARCH" in arm64) BUN_ARCH="aarch64";; amd64) BUN_ARCH="x64";; *) echo "Unsupported arch: $DPKG_ARCH" >&2; exit 1;; esac && \
-    curl -fsSL --retry 3 "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-${BUN_ARCH}.zip" \
-    -o /tmp/bun.zip && \
-    unzip -q /tmp/bun.zip -d /tmp && \
-    mv /tmp/bun-linux-${BUN_ARCH}/bun /usr/local/bin/bun && \
-    chmod +x /usr/local/bin/bun && \
-    rm -rf /tmp/bun.zip /tmp/bun-linux-* && \
-    bun install -g @anthropic-ai/claude-code
+# Claude Code CLI — standalone binary, no Node.js runtime needed at runtime
+COPY --from=node-installer /usr/local/bin/claude /usr/local/bin/claude
 
 # Copy CLI tools from builder
-COPY --from=builder /usr/bin/gh /usr/bin/gh
+COPY --from=builder /usr/local/bin/gh /usr/local/bin/gh
 COPY --from=builder /usr/local/bin/gitleaks /usr/local/bin/gitleaks
-COPY --from=builder /usr/bin/glab /usr/bin/glab
+COPY --from=builder /usr/local/bin/glab /usr/local/bin/glab
 
 # Non-root user
-RUN useradd -m -u 1000 reviewate
+RUN adduser -D -u 1000 reviewate
 USER reviewate
 WORKDIR /home/reviewate
 
@@ -71,7 +71,7 @@ RUN printf '#!/bin/sh\nmkdir -p /tmp/.claude\necho '"'"'{"hasCompletedOnboarding
 ENV REVIEWATE_CONTAINER_MODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PATH="/app/.venv/bin:/root/.bun/bin:${PATH}" \
+    PATH="/app/.venv/bin:${PATH}" \
     GH_CONFIG_DIR="/tmp/gh" \
     GLAB_CONFIG_DIR="/tmp/glab"
 

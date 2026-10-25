@@ -3,7 +3,7 @@
 # ===========================
 # Stage 1: Builder
 # ===========================
-FROM node:24-alpine AS builder
+FROM dhi.io/node:24-alpine3.23-dev AS builder
 
 # Install pnpm
 RUN corepack enable && corepack prepare pnpm@10.21.0 --activate
@@ -37,7 +37,7 @@ RUN pnpm --filter frontend run build
 # ===========================
 # Stage 2: Runtime
 # ===========================
-FROM node:24-alpine AS runtime
+FROM dhi.io/node:24-alpine3.23 AS runtime
 
 WORKDIR /app
 
