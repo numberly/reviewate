@@ -108,3 +108,14 @@ class GitLabSyncMembersMessage(BaseModel):
         default=None,
         description="Encrypted access token override (for subgroup tokens)",
     )
+
+
+class GitLabProjectCreatedMessage(BaseModel):
+    """Message schema for handling a GitLab project_create system hook event.
+
+    Published when a GitLab system hook fires for a new project.
+    """
+
+    project_id: int = Field(description="GitLab project ID")
+    namespace_id: int = Field(description="Namespace (group) ID that owns the project")
+    path_with_namespace: str = Field(description="Full project path (e.g. myorg/myproject)")

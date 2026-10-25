@@ -303,16 +303,39 @@ class GitHubPlugin(BaseHttpPlugin[GitHubPluginConfig]):
             "Accept": "application/vnd.github.v3+json",
         }
 
-        try:
-            response = await self.http.get("/installation/repositories", headers=headers)
+        all_repos: list[dict] = []
+        page = 1
+        per_page = 100
 
-            if response.status_code != 200:
-                raise HTTPException(
-                    status_code=response.status_code, detail=f"GitHub API error: {response.text}"
+        try:
+            while True:
+                response = await self.http.get(
+                    "/installation/repositories",
+                    headers=headers,
+                    params={"page": page, "per_page": per_page},
                 )
 
-            data = response.json()
-            return data.get("repositories", [])
+                if response.status_code != 200:
+                    raise HTTPException(
+                        status_code=response.status_code,
+                        detail=f"GitHub API error: {response.text}",
+                    )
+
+                data = response.json()
+                repos = data.get("repositories", [])
+
+                if not repos:
+                    break
+
+                all_repos.extend(repos)
+
+                if len(repos) < per_page:
+                    break
+
+                page += 1
+
+            logger.info(f"Fetched {len(all_repos)} total repositories for installation")
+            return all_repos
 
         except HTTPException as e:
             raise e

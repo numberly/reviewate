@@ -572,3 +572,71 @@ async def test_sync_prs_skips_existing_prs(
     prs = db_session.query(PullRequest).filter(PullRequest.repository_id == repo.id).all()
     assert len(prs) == 1
     assert prs[0].id == existing_pr.id
+
+
+# =============================================================================
+# installation_repositories webhook tests
+# =============================================================================
+
+
+@patch("api.sse.publishers.get_faststream_broker")
+@patch("api.routers.webhooks.github.installations.get_faststream_broker")
+def test_repositories_added_webhook_queues_pr_sync(
+    mock_get_broker_handler,
+    mock_get_broker_sse,
+    client: TestClient,
+    create_organization: Organization,
+    db_session: Session,
+    mock_github_app_private_key,
+):
+    """Test that installation_repositories.added creates repo and queues PR sync."""
+    mock_broker = MagicMock()
+    mock_broker.publish = AsyncMock(return_value=None)
+    mock_get_broker_handler.return_value = mock_broker
+    mock_get_broker_sse.return_value = mock_broker
+
+    create_organization.installation_id = "inst999"
+    create_organization.provider = "github"
+    db_session.commit()
+
+    webhook_payload = {
+        "action": "added",
+        "installation": {"id": 999},
+        "repositories_added": [
+            {
+                "id": 555,
+                "name": "new-repo",
+                "full_name": "myorg/new-repo",
+                "html_url": "https://github.com/myorg/new-repo",
+            }
+        ],
+        "repositories_removed": [],
+        "sender": {"id": 1, "login": "sender"},
+    }
+
+    response = client.post(
+        "/webhooks/github",
+        json=webhook_payload,
+        headers={
+            "x-github-event": "installation_repositories",
+            "x-hub-signature-256": "sha256=fake_signature",
+        },
+    )
+
+    assert response.status_code == 202
+    assert response.json()["processed"] is True
+
+    # Repo created with correct URL derived from full_name (no html_url in minimal payload)
+    repo = db_get_repository_by_external_id(db_session, "555")
+    assert repo is not None
+    assert repo.name == "new-repo"
+    assert repo.web_url == "https://github.com/myorg/new-repo"
+
+    # SSE event + PR sync job published
+    assert mock_broker.publish.call_count == 2
+
+    pr_sync_call = mock_broker.publish.call_args_list[1]
+    pr_sync_msg = pr_sync_call[0][0]
+    assert pr_sync_msg.owner == "myorg"
+    assert pr_sync_msg.repo_name == "new-repo"
+    assert pr_sync_call[1]["stream"] == "reviewate.events.github.sync_repository_prs"
